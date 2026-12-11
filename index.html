@@ -476,6 +476,7 @@
 </div>
 <div class="toast" id="toast" hidden></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 <script>
   const $ = s => document.querySelector(s);
   const esc = s => (s==null?'':String(s)).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -734,7 +735,12 @@
     return veh+extra;
   }
 
-  /* ======== saved quotes ======== */
+  /* ======== saved quotes (Supabase + respaldo local) ======== */
+  const SUPA_URL='https://hkkbvikjtqyjigwasupv.supabase.co';
+  const SUPA_KEY='sb_publishable_GexZ25cRupuWO1R6eUJeaw_Te9p_nNw';
+  let sb=null;
+  try{ if(window.supabase && SUPA_URL && SUPA_KEY) sb=window.supabase.createClient(SUPA_URL,SUPA_KEY); }catch(e){}
+
   const QKEY='rkr_cotizaciones_v1';
   const loadQuotes=()=>{ try{return JSON.parse(localStorage.getItem(QKEY))||[];}catch(e){return[];} };
   const saveQuotes=()=>{ try{localStorage.setItem(QKEY,JSON.stringify(quotes));}catch(e){} };
@@ -744,17 +750,38 @@
   const snapshot=()=>JSON.parse(JSON.stringify({f:state.f,items:state.items,vehicles:state.vehicles,incluye:state.incluye,cond:state.cond}));
   const fmtWhen=t=>{const d=new Date(t);return d.toLocaleDateString('es-CL',{day:'2-digit',month:'2-digit',year:'2-digit'})+' '+d.toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'});};
 
+  const rowToQuote=r=>({id:r.id,nro:r.nro,empresa:r.empresa,destino:r.destino,total:r.total,fecha:r.fecha,
+    savedAt:r.updated_at?new Date(r.updated_at).getTime():Date.now(),snapshot:r.snapshot});
+  const quoteToRow=q=>({id:q.id,nro:q.nro,empresa:q.empresa,destino:q.destino,total:Math.round(+q.total||0),fecha:q.fecha||null,
+    snapshot:q.snapshot,updated_at:new Date(q.savedAt||Date.now()).toISOString()});
+
   let toastT;
-  function toast(msg){const el=$('#toast');el.textContent=msg;el.hidden=false;clearTimeout(toastT);toastT=setTimeout(()=>el.hidden=true,2200);}
+  function toast(msg){const el=$('#toast');el.textContent=msg;el.hidden=false;clearTimeout(toastT);toastT=setTimeout(()=>el.hidden=true,2600);}
   function updateCount(){$('#qCount').textContent=quotes.length;}
 
-  function saveCurrent(){
+  async function cloudSync(){
+    if(!sb) return;
+    try{
+      const {data,error}=await sb.from('cotizaciones').select('*').order('updated_at',{ascending:false});
+      if(error) throw error;
+      quotes=(data||[]).map(rowToQuote); saveQuotes(); updateCount();
+      if(!$('#qmodal').hidden) renderList();
+    }catch(e){ /* sin conexión: queda el respaldo local */ }
+  }
+
+  async function saveCurrent(){
     const meta={nro:state.f.nro||'(sin N°)',empresa:state.f.empresa||'(sin cliente)',destino:state.f.destino||'',
       total:computeTotal(state),fecha:state.f.fecha,savedAt:Date.now()};
     const i=currentId?quotes.findIndex(q=>q.id===currentId):-1;
-    if(i>=0){ quotes[i]={...quotes[i],...meta,snapshot:snapshot()}; toast('Cotización actualizada'); }
-    else { currentId=genId(); quotes.unshift({id:currentId,...meta,snapshot:snapshot()}); toast('Cotización guardada'); }
+    let q;
+    if(i>=0){ q={...quotes[i],...meta,snapshot:snapshot()}; quotes[i]=q; }
+    else { currentId=genId(); q={id:currentId,...meta,snapshot:snapshot()}; quotes.unshift(q); }
     saveQuotes(); updateCount(); if(!$('#qmodal').hidden) renderList();
+    if(sb){
+      try{ const {error}=await sb.from('cotizaciones').upsert(quoteToRow(q)); if(error)throw error;
+        toast(i>=0?'Cotización actualizada en la nube ☁':'Cotización guardada en la nube ☁'); }
+      catch(e){ toast('Guardada localmente (sin conexión a la nube)'); }
+    } else { toast(i>=0?'Cotización actualizada':'Cotización guardada'); }
   }
   function openQuote(id){
     const q=quotes.find(x=>x.id===id); if(!q)return;
@@ -775,18 +802,20 @@
     if(!state.items.length) state.items=[{c:'',m:''}];
     currentId=id; save(); applyUI(); closeModal(); toast('Cotización cargada para editar');
   }
-  function duplicateQuote(id){
+  async function duplicateQuote(id){
     const q=quotes.find(x=>x.id===id); if(!q)return;
     const copy=JSON.parse(JSON.stringify(q));
     copy.id=genId(); copy.nro=(q.nro||'')+' (copia)'; copy.savedAt=Date.now();
     if(copy.snapshot&&copy.snapshot.f) copy.snapshot.f.nro=copy.nro;
     quotes.unshift(copy); saveQuotes(); updateCount(); renderList(); toast('Cotización duplicada');
+    if(sb){ try{ await sb.from('cotizaciones').upsert(quoteToRow(copy)); }catch(e){} }
   }
-  function deleteQuote(id){
+  async function deleteQuote(id){
     const q=quotes.find(x=>x.id===id); if(!q)return;
     if(!confirm('¿Eliminar la cotización '+(q.nro||'')+' de '+(q.empresa||'')+'? No se puede deshacer.')) return;
     quotes=quotes.filter(x=>x.id!==id); if(currentId===id) currentId=null;
     saveQuotes(); updateCount(); renderList();
+    if(sb){ try{ await sb.from('cotizaciones').delete().eq('id',id); }catch(e){} }
   }
 
   function renderList(){
@@ -811,7 +840,7 @@
       if(act==='open')openQuote(id); else if(act==='dup')duplicateQuote(id); else deleteQuote(id);
     }));
   }
-  function openModal(){ renderList(); $('#qmodal').hidden=false; }
+  function openModal(){ renderList(); $('#qmodal').hidden=false; cloudSync(); }
   function closeModal(){ $('#qmodal').hidden=true; }
   $('#listBtn').addEventListener('click',openModal);
   $('#qclose').addEventListener('click',closeModal);
@@ -849,4 +878,5 @@
   /* init */
   drawItems(); renderVehicles(); renderIncl(); renderCond();
   updateCount();
+  cloudSync();   // trae las cotizaciones de la nube si hay conexión
 </script>
